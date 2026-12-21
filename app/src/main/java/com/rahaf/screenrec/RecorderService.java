@@ -17,6 +17,14 @@ import android.util.DisplayMetrics;
 import android.view.Surface;
 import android.view.WindowManager;
 import android.widget.Toast;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.view.View;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.provider.Settings;
 
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
@@ -35,7 +43,10 @@ public class RecorderService extends Service {
     AudioRecord ar;
     Surface inSurf;
     Thread vT, aT;
-    volatile boolean stopReq, aborted, stopping;
+    volatile boolean stopReq, aborted, stopping, paused;
+    long pausedTotal, pauseStart;
+    View overlay; WindowManager wm; WindowManager.LayoutParams olp;
+    TextView tvTimer, bPause, bStop, bMin; boolean collapsed;
     final Object lock = new Object();
     int vTrack = -1, aTrack = -1;
     boolean muxStarted, hasAudio;
@@ -49,6 +60,7 @@ public class RecorderService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent == null) return START_NOT_STICKY;
         if ("STOP".equals(intent.getAction())) { stopRec(); return START_NOT_STICKY; }
+        if ("PAUSE".equals(intent.getAction())) { togglePause(); return START_NOT_STICKY; }
         if (running) return START_NOT_STICKY;
         running = true;
         try { begin(intent); } catch (Throwable t) { fail(t); }
@@ -73,7 +85,9 @@ public class RecorderService extends Service {
                 .setContentTitle("جاري التسجيل")
                 .setContentText("اضغط للإيقاف والحفظ")
                 .setContentIntent(pi)
-                .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "إيقاف", pi).build())
+                .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), paused ? "استئناف" : "إيقاف مؤقت",
+                        PendingIntent.getService(this, 1, new Intent(this, RecorderService.class).setAction("PAUSE"), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)).build())
+                .addAction(new Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_save), "إيقاف وحفظ", pi).build())
                 .setOngoing(true).build();
     }
 
@@ -98,7 +112,7 @@ public class RecorderService extends Service {
         if (in.getBooleanExtra("land", false) != (w > h)) { int t = w; w = h; h = t; }
         int cap = in.getIntExtra("cap", 0), ss = Math.min(w, h);
         if (cap > 0 && ss > cap) { float s = (float) cap / ss; w = (int) (w * s); h = (int) (h * s); }
-        w &= ~1; h &= ~1;
+        w &= ~15; h &= ~15;
         int fps = in.getIntExtra("fps", 60), br = in.getIntExtra("br", 24);
 
         MediaFormat vf = MediaFormat.createVideoFormat("video/avc", w, h);
@@ -106,8 +120,8 @@ public class RecorderService extends Service {
         vf.setInteger(MediaFormat.KEY_BIT_RATE, br * 1_000_000);
         vf.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-        vf.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
-        vf.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000);
+        vf.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh);
+        vf.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel52);
         vEnc = MediaCodec.createEncoderByType("video/avc");
         vEnc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         inSurf = vEnc.createInputSurface();
@@ -147,8 +161,11 @@ public class RecorderService extends Service {
         vT = new Thread(this::videoLoop); vT.start();
         if (hasAudio) { aT = new Thread(this::audioLoop); aT.start(); }
         vd = mp.createVirtualDisplay("rahafrec", w, h, dm.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inSurf, null, null);
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC, inSurf, null, main_cb());
+        if (in.getBooleanExtra("overlay", true) && Settings.canDrawOverlays(this)) main.post(this::showOverlay);
     }
+
+    Handler main_cb() { return null; }
 
     void startMux() { // call with lock held
         if (!muxStarted && vTrack >= 0 && (!hasAudio || aTrack >= 0)) {
@@ -159,8 +176,8 @@ public class RecorderService extends Service {
     void write(int track, ByteBuffer buf, MediaCodec.BufferInfo bi, boolean video) {
         synchronized (lock) {
             while (!muxStarted && !aborted) { try { lock.wait(200); } catch (InterruptedException e) { return; } }
-            if (aborted || !muxStarted) return;
-            long pts = Math.max(0, bi.presentationTimeUs - baseUs);
+            if (aborted || !muxStarted || paused) return;
+            long pts = Math.max(0, bi.presentationTimeUs - baseUs - pausedTotal);
             if (video) { if (pts <= lastV) pts = lastV + 1; lastV = pts; }
             else { if (pts <= lastA) pts = lastA + 1; lastA = pts; }
             bi.presentationTimeUs = pts;
@@ -229,9 +246,88 @@ public class RecorderService extends Service {
         } catch (Throwable t) { fail(t); }
     }
 
+    void togglePause() {
+        if (!running || stopping) return;
+        synchronized (lock) {
+            long now = System.nanoTime() / 1000;
+            if (!paused) { paused = true; pauseStart = now; }
+            else {
+                pausedTotal += now - pauseStart; paused = false;
+                try { Bundle b = new Bundle(); b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0); vEnc.setParameters(b); } catch (Throwable ignored) {}
+            }
+        }
+        main.post(() -> {
+            if (bPause != null) bPause.setText(paused ? "▶" : "⏸");
+            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, notif());
+        });
+    }
+
+    TextView btn(String t, int sp) {
+        TextView v = new TextView(this);
+        v.setText(t); v.setTextSize(sp); v.setTextColor(0xFFFFFFFF); v.setPadding(22, 6, 22, 6);
+        return v;
+    }
+
+    void showOverlay() {
+        try {
+            wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            LinearLayout l = new LinearLayout(this);
+            l.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xCC14141C); bg.setCornerRadius(90);
+            l.setBackground(bg); l.setPadding(24, 8, 24, 8);
+            tvTimer = btn("00:00", 14);
+            bPause = btn("⏸", 22);
+            bStop = btn("⏹", 22);
+            bMin = btn("–", 22);
+            l.addView(tvTimer); l.addView(bPause); l.addView(bStop); l.addView(bMin);
+            bPause.setOnClickListener(v -> togglePause());
+            bStop.setOnClickListener(v -> stopRec());
+            bMin.setOnClickListener(v -> {
+                collapsed = !collapsed;
+                int vis = collapsed ? View.GONE : View.VISIBLE;
+                tvTimer.setVisibility(vis); bPause.setVisibility(vis); bStop.setVisibility(vis);
+                bMin.setText(collapsed ? "●" : "–");
+            });
+            olp = new WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            olp.gravity = Gravity.TOP | Gravity.START; olp.x = 40; olp.y = 220;
+            tvTimer.setOnTouchListener(new View.OnTouchListener() {
+                float dx, dy; int sx, sy;
+                @Override public boolean onTouch(View v, MotionEvent e) {
+                    if (e.getAction() == MotionEvent.ACTION_DOWN) { dx = e.getRawX(); dy = e.getRawY(); sx = olp.x; sy = olp.y; }
+                    else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                        olp.x = sx + (int) (e.getRawX() - dx); olp.y = sy + (int) (e.getRawY() - dy);
+                        wm.updateViewLayout(overlay, olp);
+                    }
+                    return true;
+                }
+            });
+            overlay = l;
+            wm.addView(l, olp);
+            overlayTick();
+        } catch (Throwable t) { toast("تعذر عرض الأزرار العائمة"); }
+    }
+
+    void overlayTick() {
+        if (overlay == null || !running) return;
+        long now = System.nanoTime() / 1000;
+        long el = (now - baseUs - pausedTotal - (paused ? now - pauseStart : 0)) / 1_000_000;
+        if (el < 0) el = 0;
+        tvTimer.setText(String.format(Locale.US, "%02d:%02d", el / 60, el % 60));
+        main.postDelayed(this::overlayTick, 500);
+    }
+
+    void removeOverlay() {
+        try { if (overlay != null && wm != null) wm.removeView(overlay); } catch (Throwable ignored) {}
+        overlay = null;
+    }
+
     void stopRec() {
         if (!running || stopping) return;
         stopping = true;
+        main.post(this::removeOverlay);
         try { if (vd != null) vd.release(); } catch (Throwable ignored) {}
         stopReq = true;
         new Thread(() -> {

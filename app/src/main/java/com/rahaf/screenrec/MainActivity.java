@@ -19,7 +19,7 @@ public class MainActivity extends Activity {
     static final String[] BR = {"8", "16", "24", "40", "60", "100"};
     static final String[] AUD = {"الصوت الداخلي", "المايك", "بدون صوت"};
     Spinner sRes, sFps, sBr, sAud;
-    CheckBox land;
+    CheckBox land, ovl;
     Button btn;
     Handler h = new Handler(Looper.getMainLooper());
 
@@ -54,6 +54,9 @@ public class MainActivity extends Activity {
         land = new CheckBox(this);
         land.setText("أفقي (للألعاب)"); land.setTextColor(Color.WHITE);
         p.addView(land);
+        ovl = new CheckBox(this);
+        ovl.setText("أزرار عائمة (إيقاف مؤقت / إيقاف)"); ovl.setTextColor(Color.WHITE); ovl.setChecked(true);
+        p.addView(ovl);
         btn = new Button(this);
         btn.setTextSize(20); btn.setTextColor(Color.WHITE);
         btn.setOnClickListener(v -> toggle());
@@ -78,6 +81,11 @@ public class MainActivity extends Activity {
     void toggle() {
         if (RecorderService.running) {
             startService(new Intent(this, RecorderService.class).setAction("STOP"));
+            return;
+        }
+        if (ovl.isChecked() && !android.provider.Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "فعّل «العرض فوق التطبيقات» لـ Rahaf Rec ثم ارجع واضغط ابدأ", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:" + getPackageName())));
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -107,7 +115,8 @@ public class MainActivity extends Activity {
                 .putExtra("fps", Integer.parseInt(FPS[sFps.getSelectedItemPosition()]))
                 .putExtra("br", Integer.parseInt(BR[sBr.getSelectedItemPosition()]))
                 .putExtra("audio", sAud.getSelectedItemPosition())
-                .putExtra("land", land.isChecked());
+                .putExtra("land", land.isChecked())
+                .putExtra("overlay", ovl.isChecked());
         startForegroundService(i);
         moveTaskToBack(true);
     }

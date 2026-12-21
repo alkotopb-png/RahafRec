@@ -63,6 +63,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 220);
         lp.topMargin = 64;
         p.addView(btn, lp);
+        Button idle = new Button(this);
+        idle.setText("إظهار الزر العائم فقط");
+        idle.setOnClickListener(v -> {
+            if (!android.provider.Settings.canDrawOverlays(this)) {
+                Toast.makeText(this, "فعّل «العرض فوق التطبيقات» ثم اضغط مرة ثانية", Toast.LENGTH_LONG).show();
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:" + getPackageName())));
+            } else { startService(new Intent(this, RecorderService.class).setAction("SHOWIDLE")); moveTaskToBack(true); }
+        });
+        p.addView(idle);
         TextView n = new TextView(this);
         n.setText("يُحفظ في المعرض: Movies/RahafRec\nاختر «الشاشة كاملة» عند ظهور الإذن.\nبعض التطبيقات تمنع التقاط صوتها الداخلي.");
         n.setTextColor(Color.GRAY); n.setPadding(0, 48, 0, 0);
@@ -117,6 +126,12 @@ public class MainActivity extends Activity {
                 .putExtra("audio", sAud.getSelectedItemPosition())
                 .putExtra("land", land.isChecked())
                 .putExtra("overlay", ovl.isChecked());
+        getSharedPreferences("s", 0).edit()
+                .putInt("cap", RES_V[sRes.getSelectedItemPosition()])
+                .putInt("fps", Integer.parseInt(FPS[sFps.getSelectedItemPosition()]))
+                .putInt("br", Integer.parseInt(BR[sBr.getSelectedItemPosition()]))
+                .putInt("audio", sAud.getSelectedItemPosition())
+                .putBoolean("land", land.isChecked()).apply();
         startForegroundService(i);
         moveTaskToBack(true);
     }

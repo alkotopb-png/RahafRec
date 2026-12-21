@@ -61,7 +61,12 @@ public class RecorderService extends Service {
         if (intent == null) return START_NOT_STICKY;
         if ("STOP".equals(intent.getAction())) { stopRec(); return START_NOT_STICKY; }
         if ("PAUSE".equals(intent.getAction())) { togglePause(); return START_NOT_STICKY; }
+        if ("SHOWIDLE".equals(intent.getAction())) {
+            if (!running && Settings.canDrawOverlays(this)) main.post(this::showOverlay);
+            return START_NOT_STICKY;
+        }
         if (running) return START_NOT_STICKY;
+        resetState();
         running = true;
         try { begin(intent); } catch (Throwable t) { fail(t); }
         return START_NOT_STICKY;
@@ -162,7 +167,7 @@ public class RecorderService extends Service {
         if (hasAudio) { aT = new Thread(this::audioLoop); aT.start(); }
         vd = mp.createVirtualDisplay("rahafrec", w, h, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR | DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC, inSurf, null, main_cb());
-        if (in.getBooleanExtra("overlay", true) && Settings.canDrawOverlays(this)) main.post(this::showOverlay);
+        if (in.getBooleanExtra("overlay", true) && Settings.canDrawOverlays(this)) main.post(this::showOverlay); else main.post(this::updateMode);
     }
 
     Handler main_cb() { return null; }
@@ -268,7 +273,10 @@ public class RecorderService extends Service {
         return v;
     }
 
+    TextView bRec, bClose;
+
     void showOverlay() {
+        if (overlay != null) { updateMode(); return; }
         try {
             wm = (WindowManager) getSystemService(WINDOW_SERVICE);
             LinearLayout l = new LinearLayout(this);
@@ -279,21 +287,20 @@ public class RecorderService extends Service {
             tvTimer = btn("00:00", 14);
             bPause = btn("⏸", 22);
             bStop = btn("⏹", 22);
+            bRec = btn("⏺", 22); bRec.setTextColor(0xFFFF4D5E);
+            bClose = btn("✕", 18);
             bMin = btn("–", 22);
-            l.addView(tvTimer); l.addView(bPause); l.addView(bStop); l.addView(bMin);
+            l.addView(tvTimer); l.addView(bPause); l.addView(bStop); l.addView(bRec); l.addView(bClose); l.addView(bMin);
             bPause.setOnClickListener(v -> togglePause());
             bStop.setOnClickListener(v -> stopRec());
-            bMin.setOnClickListener(v -> {
-                collapsed = !collapsed;
-                int vis = collapsed ? View.GONE : View.VISIBLE;
-                tvTimer.setVisibility(vis); bPause.setVisibility(vis); bStop.setVisibility(vis);
-                bMin.setText(collapsed ? "●" : "–");
-            });
+            bRec.setOnClickListener(v -> startActivity(new Intent(this, CaptureActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+            bClose.setOnClickListener(v -> { removeOverlay(); stopSelf(); });
+            bMin.setOnClickListener(v -> { collapsed = !collapsed; updateMode(); });
             olp = new WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT);
             olp.gravity = Gravity.TOP | Gravity.START; olp.x = 40; olp.y = 220;
-            tvTimer.setOnTouchListener(new View.OnTouchListener() {
+            View.OnTouchListener drag = new View.OnTouchListener() {
                 float dx, dy; int sx, sy;
                 @Override public boolean onTouch(View v, MotionEvent e) {
                     if (e.getAction() == MotionEvent.ACTION_DOWN) { dx = e.getRawX(); dy = e.getRawY(); sx = olp.x; sy = olp.y; }
@@ -303,20 +310,42 @@ public class RecorderService extends Service {
                     }
                     return true;
                 }
-            });
+            };
+            tvTimer.setOnTouchListener(drag);
             overlay = l;
             wm.addView(l, olp);
+            updateMode();
             overlayTick();
-        } catch (Throwable t) { toast("تعذر عرض الأزرار العائمة"); }
+        } catch (Throwable t) { overlay = null; toast("تعذر عرض الأزرار العائمة"); }
     }
 
+    void updateMode() {
+        if (overlay == null) return;
+        boolean rec = running && !stopping;
+        int v = collapsed ? View.GONE : View.VISIBLE;
+        tvTimer.setVisibility(rec ? v : View.GONE);
+        bPause.setVisibility(rec ? v : View.GONE);
+        bStop.setVisibility(rec ? v : View.GONE);
+        bRec.setVisibility(rec ? View.GONE : v);
+        bClose.setVisibility(rec ? View.GONE : v);
+        bMin.setText(collapsed ? "●" : "–");
+        bPause.setText(paused ? "▶" : "⏸");
+    }
+
+    boolean tickOn;
     void overlayTick() {
-        if (overlay == null || !running) return;
-        long now = System.nanoTime() / 1000;
-        long el = (now - baseUs - pausedTotal - (paused ? now - pauseStart : 0)) / 1_000_000;
-        if (el < 0) el = 0;
-        tvTimer.setText(String.format(Locale.US, "%02d:%02d", el / 60, el % 60));
-        main.postDelayed(this::overlayTick, 500);
+        if (tickOn) return;
+        tickOn = true;
+        main.post(new Runnable() { @Override public void run() {
+            if (overlay == null) { tickOn = false; return; }
+            if (running && !stopping) {
+                long now = System.nanoTime() / 1000;
+                long el = (now - baseUs - pausedTotal - (paused ? now - pauseStart : 0)) / 1_000_000;
+                if (el < 0) el = 0;
+                tvTimer.setText(String.format(Locale.US, "%02d:%02d", el / 60, el % 60));
+            }
+            main.postDelayed(this, 500);
+        }});
     }
 
     void removeOverlay() {
@@ -324,10 +353,16 @@ public class RecorderService extends Service {
         overlay = null;
     }
 
+    void resetState() {
+        stopReq = aborted = stopping = paused = false;
+        pausedTotal = 0; vTrack = aTrack = -1; muxStarted = false; lastV = lastA = -1;
+        vT = aT = null; vd = null; vEnc = aEnc = null; ar = null; muxer = null; pfd = null; uri = null; mp = null;
+    }
+
     void stopRec() {
         if (!running || stopping) return;
         stopping = true;
-        main.post(this::removeOverlay);
+        main.post(this::updateMode);
         try { if (vd != null) vd.release(); } catch (Throwable ignored) {}
         stopReq = true;
         new Thread(() -> {
@@ -356,6 +391,7 @@ public class RecorderService extends Service {
         if (ok) toast("تم الحفظ ✔ Movies/RahafRec");
         running = false;
         stopForeground(true);
-        stopSelf();
+        main.post(this::updateMode);
+        if (overlay == null) stopSelf();
     }
 }
